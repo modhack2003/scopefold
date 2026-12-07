@@ -330,6 +330,7 @@ def main():
     doctor.add_argument('--bugcrowd', action='store_true', help='Also verify the optional Bugcrowd connection')
     bugcrowd = commands.add_parser('bugcrowd', help='Manage the optional Bugcrowd connection')
     bugcrowd.add_argument('action', choices=('setup', 'check', 'forget'))
+    bugcrowd.add_argument('--submissions', action='store_true', help='Use the separate read-only submissions token')
     commands.add_parser('stats', help='Show snapshot dates, counts and coverage')
     commands.add_parser('sources', help='Show source URLs and provenance')
     commands.add_parser('filters', help='Show the available catalog filters')
@@ -352,15 +353,16 @@ def main():
             build(args.source, args.database, args.previous, args.evidence)
             return
         if args.command == 'bugcrowd':
-            from bugcrowd_api import ENV, forget_token, setup, verify_connection
+            from bugcrowd_api import ENV, SUBMISSIONS_ENV, forget_token, setup, verify_connection
             if args.action == 'setup':
-                setup()
+                setup(submissions=args.submissions)
             elif args.action == 'check':
-                verify_connection()
-                print('Bugcrowd connection verified.')
+                verify_connection(submissions=args.submissions)
+                print('Bugcrowd submissions connection verified.' if args.submissions else 'Bugcrowd connection verified.')
             else:
-                forget_token()
-                print(f'Saved Bugcrowd token removed. Clear {ENV} if you supplied it separately.')
+                forget_token(submissions=args.submissions)
+                env = SUBMISSIONS_ENV if args.submissions else ENV
+                print(f'Saved Bugcrowd token removed. Clear {env} if you supplied it separately.')
             return
         if args.command == 'doctor':
             from scripts.check_mcp import doctor

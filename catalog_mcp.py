@@ -14,7 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
-from bugcrowd_api import BugcrowdError, review_engagement, verify_connection
+from bugcrowd_api import BugcrowdError, get_submission, list_submissions, review_engagement, verify_connection
 from catalog import DEFAULT_DATABASE, count_matches, filter_options, open_catalog
 from catalog_review import project_section
 
@@ -52,6 +52,29 @@ def create_server(database: Path, snapshots=None) -> MCPServer:
             return {"status": "not_found", "message": "Provide an exact Bugcrowd catalog ID."}
         try:
             return review_engagement(json.loads(row["record"]), engagement_id)
+        except BugcrowdError as error:
+            return {"status": error.code, "message": str(error)}
+
+    @server.tool(annotations=live_read)
+    def bugcrowd_list_submissions(
+        limit: Annotated[int, Field(ge=1, le=25)] = 10,
+        offset: Annotated[int, Field(ge=0, le=2147483647)] = 0,
+        needs_action: StrictBool = False,
+        state: Annotated[str, Field(max_length=32)] | None = None,
+    ) -> dict:
+        """Read report status metadata. Set needs_action to true for reports awaiting your action."""
+        try:
+            return list_submissions(limit, offset, needs_action, state)
+        except BugcrowdError as error:
+            return {"status": error.code, "message": str(error)}
+
+    @server.tool(annotations=live_read)
+    def bugcrowd_get_submission_status(
+        submission_id: Annotated[str, Field(min_length=36, max_length=36)],
+    ) -> dict:
+        """Read status metadata for one report by its exact Bugcrowd submission UUID."""
+        try:
+            return get_submission(submission_id)
         except BugcrowdError as error:
             return {"status": error.code, "message": str(error)}
 

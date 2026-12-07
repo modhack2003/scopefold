@@ -34,7 +34,7 @@ class BugcrowdTests(unittest.TestCase):
               patch.object(api, 'save_token') as save,
               redirect_stdout(output)):
             api.setup()
-            save.assert_called_once_with(TOKEN)
+            save.assert_called_once_with(TOKEN, False)
         self.assertNotIn(TOKEN, output.getvalue())
 
     def test_invalid_connection_does_not_replace_existing_token(self):
@@ -106,6 +106,58 @@ class BugcrowdTests(unittest.TestCase):
             api.verify_connection(TOKEN)
         self.assertEqual(raised.exception.code, 'insufficient_scope')
         self.assertNotIn(TOKEN, str(raised.exception))
+
+    @unittest.skipIf(api.os.name == 'nt', 'POSIX file storage')
+    def test_submissions_token_is_separate_from_the_engagement_token(self):
+        with TemporaryDirectory() as temp:
+            secret = Path(temp) / 'scopefold' / 'bugcrowd.token'
+            with patch.dict(api.os.environ, {}, clear=True), patch.object(api, 'credential_path', return_value=secret):
+                api.save_token(TOKEN)
+                self.assertIsNone(api.read_token(submissions=True))
+                api.save_token('Token reports-key:reports-secret', submissions=True)
+                self.assertEqual(api.read_token(), TOKEN)
+                self.assertEqual(api.read_token(submissions=True), 'Token reports-key:reports-secret')
+                api.forget_token(submissions=True)
+                self.assertIsNone(api.read_token(submissions=True))
+                self.assertEqual(api.read_token(), TOKEN)
+
+    def test_submissions_connection_checks_the_right_scope(self):
+        body = json.dumps({'errors': [{'code': 'insufficient_scope', 'detail': TOKEN}]}).encode()
+        response = HTTPError(api.API, 403, TOKEN, {}, BytesIO(body))
+        with (patch.object(api, 'read_url', side_effect=response) as fetch,
+              self.assertRaisesRegex(api.BugcrowdError, 'read:submissions')):
+            api.verify_connection(TOKEN, submissions=True)
+        self.assertEqual(fetch.call_args.args[0], api.API + '/submissions?limit=1')
+
+    def test_submissions_list_returns_only_status_metadata(self):
+        row = {'id': IDENT, 'state': 'triaged', 'severity': 'p2_high', 'needs_action': True,
+               'last_activity_at': '2026-12-07T09:00:00Z', 'title': 'private fixture title',
+               'description': 'private fixture content', 'links': {'self': 'private link'}}
+        with (patch.object(api, 'require_token', return_value=TOKEN) as token,
+              patch.object(api, 'api_get', return_value={'data': [row], 'pagination': {'has_more': True}}) as request):
+            result = api.list_submissions(limit=1, offset=20, needs_action=True, state='triaged')
+        self.assertEqual(result['next_offset'], 21)
+        self.assertEqual(result['submissions'][0]['needs_action'], True)
+        self.assertNotIn('private', json.dumps(result))
+        token.assert_called_once_with(True)
+        request.assert_called_once_with('/submissions?limit=1&offset=20&sort=-last_activity_at&needs_action=true&state=triaged', TOKEN)
+
+    def test_single_submission_status_allows_only_provider_status_fields(self):
+        data = {'id': IDENT, 'type': 'submission', 'attributes': {
+            'state': 'resolved', 'severity': 'p2_severe', 'needs_your_action': False,
+            'last_activity_at': None, 'title': 'private title',
+        }, 'relationships': {'activities': {'raw': 'private content'}}}
+        with (patch.object(api, 'require_token', return_value=TOKEN),
+              patch.object(api, 'api_get', return_value={'data': data})):
+            result = api.get_submission(IDENT)
+        self.assertEqual(result['submission']['severity'], 'p2_high')
+        self.assertEqual(result['submission']['needs_action'], False)
+        self.assertNotIn('private', json.dumps(result))
+
+    def test_submission_rejects_invalid_path_before_network(self):
+        with patch.object(api, 'api_get') as fetch, self.assertRaisesRegex(api.BugcrowdError, 'exact'):
+            api.get_submission('../engagements')
+        fetch.assert_not_called()
 
     def test_redirect_cannot_forward_authorization(self):
         self.assertIsNone(api.NoRedirect().redirect_request(

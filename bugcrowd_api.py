@@ -11,7 +11,7 @@ import stat
 import sys
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID
 import warnings
@@ -21,6 +21,10 @@ API = 'https://hacker-api.bugcrowd.com/v1'
 WEBSITE = 'https://bugcrowd.com'
 CREDENTIALS = WEBSITE + '/settings/api_credentials'
 ENV = 'BUGCROWD_HACKER_API_TOKEN'
+SUBMISSIONS_ENV = 'BUGCROWD_SUBMISSIONS_API_TOKEN'
+SUBMISSION_STATES = {'new', 'out_of_scope', 'not_applicable', 'not_reproducible',
+                     'triaged', 'unresolved', 'resolved', 'informational'}
+SUBMISSION_SEVERITIES = {'p1_critical', 'p2_high', 'p2_severe', 'p3_moderate', 'p4_low', 'p5_informational'}
 MAX_RESPONSE = 4 * 1024 * 1024
 STATES = {'launching', 'launch_paused', 'in_progress', 'in_progress_paused',
           'finalizing', 'completed', 'cancelling'}
@@ -30,7 +34,6 @@ KNOWN_ERRORS = {
     'token_revoked': 'The Bugcrowd token was revoked. Run setup with a new token.',
     'hacker_api_disabled': 'Bugcrowd has not enabled Hacker API access for this account.',
     'identity_not_verified': 'Verify your identity in Bugcrowd before connecting.',
-    'insufficient_scope': 'Create a token with the read:engagement_list scope.',
     'user_banned': 'Bugcrowd denied Hacker API access for this account.',
     'scope_not_published': 'Bugcrowd has not published scope for this engagement.',
     'not_found': 'Bugcrowd could not find this engagement for the account.',
@@ -64,19 +67,29 @@ def credential_path():
     return Path.home() / '.config' / 'scopefold' / 'bugcrowd.token'
 
 
+def token_path(submissions):
+    path = credential_path()
+    return path.with_name('bugcrowd-submissions.token') if submissions else path
+
+
+def vault_service(submissions):
+    return 'Scopefold Bugcrowd Submissions' if submissions else 'Scopefold Bugcrowd'
+
+
 def check_private_directory(path):
     directory = path.lstat()
     if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
         raise BugcrowdError('unsafe_storage', 'The Scopefold credential directory must be private to your local user.')
 
 
-def read_token():
-    if ENV in os.environ:
-        return validated_token(os.environ[ENV])
+def read_token(submissions=False):
+    env = SUBMISSIONS_ENV if submissions else ENV
+    if env in os.environ:
+        return validated_token(os.environ[env])
     if os.name == 'nt':
-        token = saved_windows_token()
+        token = saved_windows_token(submissions)
         return validated_token(token) if token is not None else None
-    path = credential_path()
+    path = token_path(submissions)
     try:
         check_private_directory(path.parent)
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as incoming:
@@ -100,21 +113,21 @@ def windows_keyring():
         raise BugcrowdError('storage_error', 'Install requirements-mcp.txt to use Windows Credential Manager.') from None
 
 
-def saved_windows_token():
+def saved_windows_token(submissions):
     try:
-        return windows_keyring().get_password('Scopefold Bugcrowd', 'hacker-api')
+        return windows_keyring().get_password(vault_service(submissions), 'hacker-api')
     except Exception:
         raise BugcrowdError('storage_error', 'Scopefold could not open the Windows Bugcrowd credential.') from None
 
 
-def save_token(token):
+def save_token(token, submissions=False):
     if os.name == 'nt':
         try:
-            windows_keyring().set_password('Scopefold Bugcrowd', 'hacker-api', token)
+            windows_keyring().set_password(vault_service(submissions), 'hacker-api', token)
         except Exception:
             raise BugcrowdError('storage_error', 'Scopefold could not save to Windows Credential Manager.') from None
         return
-    path = credential_path()
+    path = token_path(submissions)
     temporary = None
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -130,16 +143,16 @@ def save_token(token):
             temporary.unlink(missing_ok=True)
 
 
-def forget_token():
+def forget_token(submissions=False):
     if os.name == 'nt':
         try:
             vault = windows_keyring()
-            if vault.get_password('Scopefold Bugcrowd', 'hacker-api') is not None:
-                vault.delete_password('Scopefold Bugcrowd', 'hacker-api')
+            if vault.get_password(vault_service(submissions), 'hacker-api') is not None:
+                vault.delete_password(vault_service(submissions), 'hacker-api')
         except Exception:
             raise BugcrowdError('storage_error', 'Scopefold could not remove the Windows Bugcrowd credential.') from None
         return
-    path = credential_path()
+    path = token_path(submissions)
     try:
         check_private_directory(path.parent)
         path.unlink(missing_ok=True)
@@ -149,7 +162,7 @@ def forget_token():
         raise BugcrowdError('storage_error', 'Scopefold could not remove the saved Bugcrowd token.') from None
 
 
-def api_error(error):
+def api_error(error, path):
     if error.code == 429:
         delay = error.headers.get('Retry-After', '')
         message = f'Bugcrowd rate limit reached. Retry in {delay} seconds.' if re.fullmatch(r'[0-9]{1,6}', delay) else (
@@ -159,6 +172,11 @@ def api_error(error):
         code = json.loads(error.read(8192))['errors'][0]['code']
     except (ValueError, KeyError, TypeError, IndexError, OSError, TimeoutError):
         code = None
+    if code == 'insufficient_scope':
+        scope = 'read:submissions' if path.startswith('/submissions') else 'read:engagement_list'
+        return BugcrowdError(code, f'Create a token with the {scope} scope.')
+    if code == 'not_found' and path.startswith('/submissions'):
+        return BugcrowdError(code, 'Bugcrowd could not find this submission for the account.')
     if isinstance(code, str) and code in KNOWN_ERRORS:
         return BugcrowdError(code, KNOWN_ERRORS[code])
     return BugcrowdError('api_error', f'Bugcrowd returned HTTP {error.code}.')
@@ -181,7 +199,7 @@ def api_get(path, token):
             return response
     except HTTPError as error:
         with error:
-            raise api_error(error) from None
+            raise api_error(error, path) from None
     except (URLError, OSError, TimeoutError):
         raise BugcrowdError('network_error', 'Could not reach the Bugcrowd Hacker API over HTTPS.') from None
     except (ValueError, UnicodeError):
@@ -189,23 +207,32 @@ def api_get(path, token):
     raise BugcrowdError('unexpected_response', 'Bugcrowd returned an unexpected response.')
 
 
-def verify_connection(token=None):
-    token = read_token() if token is None else token
+def require_token(submissions=False):
+    token = read_token(submissions)
     if token is None:
-        raise BugcrowdError('not_configured', 'Run catalog.py bugcrowd setup in a local terminal.')
-    response = api_get('/engagements?limit=1', token)
+        flag = ' --submissions' if submissions else ''
+        raise BugcrowdError('not_configured', f'Run catalog.py bugcrowd setup{flag} in a local terminal.')
+    return token
+
+
+def verify_connection(token=None, submissions=False):
+    token = require_token(submissions) if token is None else token
+    path = '/submissions' if submissions else '/engagements'
+    response = api_get(path + '?limit=1', token)
     if not isinstance(response.get('data'), list):
-        raise BugcrowdError('unexpected_response', 'Bugcrowd did not return an engagement list.')
+        raise BugcrowdError('unexpected_response', 'Bugcrowd did not return the expected list.')
     return {'status': 'connected'}
 
 
-def setup():
+def setup(submissions=False):
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         raise BugcrowdError('terminal_required', 'Run setup yourself in a local terminal with hidden input.')
-    if ENV in os.environ:
-        raise BugcrowdError('env_override', f'This terminal already sets {ENV}. Clear it before saving a local token.')
+    env = SUBMISSIONS_ENV if submissions else ENV
+    if env in os.environ:
+        raise BugcrowdError('env_override', f'This terminal already sets {env}. Clear it before saving a local token.')
     print(f'Open {CREDENTIALS}')
-    print('Create a token with an expiry date and only the read:engagement_list scope.')
+    scope = 'read:submissions' if submissions else 'read:engagement_list'
+    print(f'Create a token with an expiry date and only the {scope} scope.')
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('error', GetPassWarning)
@@ -214,8 +241,8 @@ def setup():
         raise BugcrowdError('cancelled', 'Bugcrowd token setup was cancelled.') from None
     except GetPassWarning:
         raise BugcrowdError('terminal_required', 'Hidden input is unavailable in this terminal.') from None
-    verify_connection(token)
-    save_token(token)
+    verify_connection(token, submissions)
+    save_token(token, submissions)
     print('Bugcrowd connected and saved for this local user.')
 
 
@@ -279,9 +306,7 @@ def review_engagement(record, engagement_id):
         ident = str(UUID(engagement_id))
     except (ValueError, AttributeError):
         raise BugcrowdError('invalid_engagement_id', 'Provide the exact Bugcrowd engagement UUID.') from None
-    token = read_token()
-    if token is None:
-        raise BugcrowdError('not_configured', 'Run catalog.py bugcrowd setup in a local terminal.')
+    token = require_token()
     verify_public_page(code)
     path = f'/engagements/{ident}'
     engagement = api_get(path, token).get('data')
@@ -319,3 +344,58 @@ def review_engagement(record, engagement_id):
                 'in_scope_count': record['scope'].get('in_scope_count'),
                 'out_of_scope_count': record['scope'].get('out_of_scope_count'),
             }}
+
+
+
+def submission_uuid(value):
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return None
+
+
+def submission_status(row, ident, action_field):
+    # Allowlist metadata before returning any information to the MCP caller.
+    state = row.get('state')
+    severity = row.get('severity')
+    needs_action = row.get(action_field)
+    state = state if isinstance(state, str) and state in SUBMISSION_STATES else None
+    severity = severity if isinstance(severity, str) and severity in SUBMISSION_SEVERITIES else None
+    return {'id': ident, 'state': state, 'severity': 'p2_high' if severity == 'p2_severe' else severity,
+            'needs_action': needs_action if type(needs_action) is bool else None,
+            'last_activity_at': timestamp(row.get('last_activity_at'))}
+
+
+def list_submissions(limit=10, offset=0, needs_action=False, state=None):
+    query = {'limit': limit, 'offset': offset, 'sort': '-last_activity_at'}
+    if needs_action is True:
+        query['needs_action'] = 'true'
+    if state is not None:
+        if state not in SUBMISSION_STATES:
+            raise BugcrowdError('invalid_state', 'Choose a documented Bugcrowd submission state.')
+        query['state'] = state
+    response = api_get('/submissions?' + urlencode(query), require_token(True))
+    items, pagination = response.get('data'), response.get('pagination')
+    if not isinstance(items, list) or not isinstance(pagination, dict) or len(items) > limit:
+        raise BugcrowdError('unexpected_response', 'Bugcrowd did not return the expected submission page.')
+    results = []
+    for row in items:
+        ident = submission_uuid(row.get('id')) if isinstance(row, dict) else None
+        if ident is None:
+            raise BugcrowdError('unexpected_response', 'Bugcrowd returned an invalid submission ID.')
+        results.append(submission_status(row, ident, 'needs_action'))
+    return {'status': 'found', 'submissions': results,
+            'next_offset': offset + len(items) if items and pagination.get('has_more') is True else None}
+
+
+def get_submission(submission_id):
+    ident = submission_uuid(submission_id)
+    if ident is None:
+        raise BugcrowdError('invalid_submission_id', 'Provide an exact Bugcrowd submission UUID.')
+    row = api_get(f'/submissions/{ident}', require_token(True)).get('data')
+    if not (isinstance(row, dict) and row.get('type') == 'submission' and submission_uuid(row.get('id')) == ident
+            and isinstance(row.get('attributes'), dict)):
+        raise BugcrowdError('unexpected_response', 'Bugcrowd did not return the requested submission.')
+    return {'status': 'found', 'submission': submission_status(row['attributes'], ident, 'needs_your_action')}

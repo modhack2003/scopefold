@@ -35,12 +35,14 @@ async def check(server_python: str, database=None) -> None:
                 assert set(tools) == {
                     "catalog_status", "catalog_filter_options", "catalog_count", "review_program_policy",
                     "bugcrowd_connection_status", "bugcrowd_review_engagement",
+                    "bugcrowd_list_submissions", "bugcrowd_get_submission_status",
                 }
                 assert all(tool.annotations.model_dump(by_alias=True)["readOnlyHint"]
                            for tool in tools.values())
                 assert {tool.name for tool in tools.values()
                         if tool.annotations.model_dump(by_alias=True)["openWorldHint"]} == {
                             "bugcrowd_connection_status", "bugcrowd_review_engagement",
+                            "bugcrowd_list_submissions", "bugcrowd_get_submission_status",
                         }
 
                 status = payload(await session.call_tool("catalog_status"))
