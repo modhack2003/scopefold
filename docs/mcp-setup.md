@@ -26,6 +26,23 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe scripts/check_mcp.py
 ```
 
+**Android / Termux**
+
+```sh
+git clone https://github.com/modhack2003/scopefold.git
+cd scopefold
+sh scripts/setup-termux.sh
+```
+
+Termux needs its own path (no venv pip bootstrap, no Android wheels for
+`rpds-py`/`pydantic-core` on PyPI): the script installs Termux's native
+Python packages, builds `pydantic-core` locally with maturin, installs
+the remaining dependencies system-wide, and verifies the stdio
+handshake. Add `--register` to also enable the server in PentestCode's
+config. Full guide, registration JSON, and troubleshooting:
+[mcp-setup-termux.md](mcp-setup-termux.md) · agent prompt:
+[agent-prompts/termux.md](agent-prompts/termux.md).
+
 Skip the clone and directory-change commands if you already opened the extracted repository. A successful check prints the bundled snapshot's record count.
 
 ## 2. Register the server in your client

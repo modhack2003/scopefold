@@ -28,6 +28,7 @@ Choose the client you are using, copy its prompt, and paste it into that client.
 
 [Codex](docs/agent-prompts/codex.md) · [Claude Code](docs/agent-prompts/claude-code.md) · [Google Antigravity](docs/agent-prompts/antigravity.md)<br>
 [OpenCode](docs/agent-prompts/opencode.md) · [PentestCode](docs/agent-prompts/pentestcode.md) · [Agent Zero](docs/agent-prompts/agent-zero.md)<br>
+[Termux (Android)](docs/agent-prompts/termux.md) · [Manual setup — Linux, Windows, Android/Termux](docs/mcp-setup.md)<br>
 [Decepticon](docs/agent-prompts/decepticon.md) · [ARTEX](docs/agent-prompts/artex.md) · [Cline](docs/agent-prompts/cline.md)<br>
 [Harmas Agent](docs/agent-prompts/harmas.md) · [Hermes Agent](docs/agent-prompts/hermes.md) · [OpenClaw](docs/agent-prompts/openclaw.md)<br>
 [GitHub Copilot in VS Code](docs/agent-prompts/copilot-vscode.md) · [Cursor](docs/agent-prompts/cursor.md) · [Gemini CLI](docs/agent-prompts/gemini-cli.md)<br>
