@@ -4,62 +4,123 @@
       <source media="(max-width: 640px) and (prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/modhack2003/scopefold/main/assets/scopefold-mobile.gif">
       <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/modhack2003/scopefold/main/assets/scopefold-mobile.png">
       <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/modhack2003/scopefold/main/assets/scopefold-wide.gif">
-      <img src="assets/scopefold-cover.svg" width="100%" alt="Explore Scopefold, the public bug bounty catalog. 3,886 records from HackerOne, Bugcrowd and independent directories.">
+      <img src="assets/scopefold-cover.svg" width="100%" alt="Scopefold coverage. Each dot represents one of the 3,886 records in the bundled snapshot.">
     </picture>
   </a>
 </h1>
 
-One dot per record. Browse published policies, compare programs, or take the SQLite catalog offline.
+**Scopefold** is a searchable catalog of public bug bounty and vulnerability disclosure programs from HackerOne, Bugcrowd, and independent directories.
 
 <p>
   <a href="https://modhack2003.github.io/scopefold/"><img src="assets/link-explore.svg" alt="Explore coverage in WebGL" width="198"></a>
   <a href="docs/catalog-filters.md"><img src="assets/link-filters.svg" alt="Read the catalog filter reference" width="157"></a>
-  <a href="docs/mcp-setup.md"><img src="assets/link-mcp.svg" alt="Set up your MCP client" width="151"></a>
+  <a href="#let-your-ai-agent-set-up-the-mcp"><img src="assets/link-mcp.svg" alt="Jump to the MCP setup prompt" width="151"></a>
 </p>
 
-| [Browse programs](https://modhack2003.github.io/scopefold/explore.html) | [Source coverage](https://modhack2003.github.io/scopefold/explore.html#report) | [Change feed](https://modhack2003.github.io/scopefold/changes.xml) |
-| --- | --- | --- |
+[Browse programs](https://modhack2003.github.io/scopefold/explore.html) · [Run offline](#run-your-first-query) · [Source report](https://modhack2003.github.io/scopefold/explore.html#report) · [Recent changes](https://modhack2003.github.io/scopefold/explore.html#changes) · [RSS](https://modhack2003.github.io/scopefold/changes.xml)
 
-Open a program to review its policy, scope evidence and account instructions. Select up to three to compare or export a shortlist. Your watchlist stays in your browser.
+Open a program to review its policy, scope evidence, and account instructions. Compare two or three programs side by side, then export a profile or comparison as JSON or Markdown. Your watchlist stays in your browser.
 
 ## Let your AI agent set up the MCP
 
-Choose the client you are using, copy its prompt, and paste it into that client. The prompt covers download, installation, registration, and a live catalog check.
+The Model Context Protocol (MCP) server requires Python 3.11+ and a client that supports local stdio. You can query the catalog without an API token.
 
-[Codex](docs/agent-prompts/codex.md) · [Claude Code](docs/agent-prompts/claude-code.md) · [Google Antigravity](docs/agent-prompts/antigravity.md)<br>
-[OpenCode](docs/agent-prompts/opencode.md) · [PentestCode](docs/agent-prompts/pentestcode.md) · [Agent Zero](docs/agent-prompts/agent-zero.md)<br>
-[Termux (Android)](docs/agent-prompts/termux.md) · [Manual setup — Linux, Windows, Android/Termux](docs/mcp-setup.md)<br>
-[Decepticon](docs/agent-prompts/decepticon.md) · [ARTEX](docs/agent-prompts/artex.md) · [Cline](docs/agent-prompts/cline.md)<br>
-[Harmas Agent](docs/agent-prompts/harmas.md) · [Hermes Agent](docs/agent-prompts/hermes.md) · [OpenClaw](docs/agent-prompts/openclaw.md)<br>
-[GitHub Copilot in VS Code](docs/agent-prompts/copilot-vscode.md) · [Cursor](docs/agent-prompts/cursor.md) · [Gemini CLI](docs/agent-prompts/gemini-cli.md)<br>
+Click **Copy** in the upper-right corner of this block, then paste the prompt into your coding agent.
 
-[Custom agent prompt](docs/mcp-setup-prompt.md) · [Manual setup](docs/mcp-setup.md)
+```text
+Set up Scopefold's read-only catalog in my current MCP client.
+On the host that runs its stdio servers, reuse an existing checkout
+or clone https://github.com/modhack2003/scopefold.git
+
+Follow docs/mcp-setup.md and my client's guide in docs/agent-prompts/.
+For an unlisted client, use docs/mcp-setup-prompt.md. On Android,
+use docs/mcp-setup-termux.md. Skip the optional Bugcrowd connection.
+
+Run scripts/check_mcp.py first. If it passes, register catalog_mcp.py
+or reuse its existing entry. Preserve unrelated settings.
+Call catalog_status with {} through this client and show program_count,
+captured_at, and updated_at if present. Report the local check separately.
+If the client call fails, tell me what still needs to be done.
+```
+
+[Manual setup for Linux, macOS, and Windows](docs/mcp-setup.md) · [Android / Termux guide](docs/mcp-setup-termux.md)
+
+<details>
+<summary><strong>Choose a client-specific prompt</strong></summary>
+
+Each link opens a dedicated prompt with its own Copy button.
+
+| Environment | Setup prompts |
+| --- | --- |
+| Terminal | [Claude Code](docs/agent-prompts/claude-code.md) · [Codex](docs/agent-prompts/codex.md) · [Gemini CLI](docs/agent-prompts/gemini-cli.md) · [OpenCode](docs/agent-prompts/opencode.md) · [PentestCode](docs/agent-prompts/pentestcode.md) |
+| Editors | [Cline](docs/agent-prompts/cline.md) · [Cursor](docs/agent-prompts/cursor.md) · [GitHub Copilot in VS Code](docs/agent-prompts/copilot-vscode.md) · [Google Antigravity](docs/agent-prompts/antigravity.md) |
+| Other agents | [Agent Zero](docs/agent-prompts/agent-zero.md) · [ARTEX](docs/agent-prompts/artex.md) · [Decepticon](docs/agent-prompts/decepticon.md) · [Harmas Agent](docs/agent-prompts/harmas.md) · [Hermes Agent](docs/agent-prompts/hermes.md) · [OpenClaw](docs/agent-prompts/openclaw.md) |
+| Android | [Termux](docs/agent-prompts/termux.md) |
+| Custom client | [General setup and verification](docs/mcp-setup-prompt.md) |
+
+</details>
 
 ## Connect a Bugcrowd token
 
-Use the same Scopefold MCP to check a public Bugcrowd engagement against the catalog snapshot. Copy the setup prompt into your coding agent to install, register, and verify the connection. Enter the token once in your own terminal using the hidden setup prompt.
+**Optional.** Use the same MCP server to [compare a public Bugcrowd engagement](docs/bugcrowd.md) with its catalog record. To [check your own submissions](docs/bugcrowd.md#check-your-submissions), use a separate read-only token.
 
-[Copy the agent setup prompt](docs/agent-prompts/bugcrowd.md) · [Bugcrowd setup guide](docs/bugcrowd.md)
+Enter tokens only at the hidden prompt in your own terminal. Never paste them into chat.
 
-Connect a separate read-only token to [check your Bugcrowd submissions](docs/bugcrowd.md#check-your-submissions), including which reports need your action.
+<details>
+<summary><strong>Show the Bugcrowd setup prompt</strong></summary>
 
-## Catalog updates
+```text
+Connect Bugcrowd to my Scopefold MCP for public engagement reviews.
+Follow docs/agent-prompts/bugcrowd.md in the Scopefold repository
+https://github.com/modhack2003/scopefold
 
-Scopefold checks public directory sources every 48 hours. A running MCP checks for a new snapshot in the background and keeps serving its local copy while downloading. Open [source coverage](https://modhack2003.github.io/scopefold/explore.html#report) to see the last successful check by source. [Refresh and recovery guide](docs/snapshot-maintenance.md)
+Reuse my existing registration if available. If I need a token, give me the
+local wizard command and wait for me to run it in my own terminal.
+Never request, read, or print my token. Verify the connection from
+the CLI and my MCP client and report both results separately.
+```
+
+[Full agent prompt](docs/agent-prompts/bugcrowd.md) · [Manual setup](docs/bugcrowd.md#connect-in-two-steps)
+
+</details>
 
 ## Run your first query
+
+The command-line tool uses [Python 3.9+](https://www.python.org/downloads/) and its standard library. Once you have the repository, you can query the bundled SQLite snapshot offline.
 
 ```sh
 git clone https://github.com/modhack2003/scopefold.git
 cd scopefold
-python3 catalog.py search --name Mozilla --evidence official_policy_available --limit 1
 ```
 
-Requires [Python 3.9+](https://www.python.org/downloads/). On Windows, use `py -3`. You can also [download the ZIP](https://github.com/modhack2003/scopefold/archive/refs/heads/main.zip), extract it, and run the query from the folder containing `catalog.py`.
+You can also [download the ZIP](https://github.com/modhack2003/scopefold/archive/refs/heads/main.zip) and open the extracted folder containing `catalog.py`. On Windows, replace `python3` with `py -3`.
+
+```sh
+python3 catalog.py search --name Mozilla --limit 1
+```
+
+The bundled snapshot has two matches. With `--limit 1`, the first result in `programs` is [Mozilla Client Security Bug Bounty](https://modhack2003.github.io/scopefold/explore.html?program=independent%3Amozilla-client#profile) (`independent:mozilla-client`). Pass `next_offset` as `--offset` to read the next page.
+
+| Task | Command |
+| --- | --- |
+| Read the full record | `python3 catalog.py show independent:mozilla-client` |
+| List [available filters](docs/catalog-filters.md) | `python3 catalog.py filters` |
+| Check snapshot dates and counts | `python3 catalog.py stats` |
+| See where the data came from | `python3 catalog.py sources` |
+| Verify SQLite and run a sample query | `python3 catalog.py doctor --catalog-only` |
+
+To use a SQL editor, [download the bundled SQLite snapshot](https://github.com/modhack2003/scopefold/raw/refs/heads/main/data/catalog.sqlite3.gz) and decompress it.
+
+<details>
+<summary><strong>How to read the records</strong></summary>
+
+A community listing can lack an owner-reviewed policy. Check the linked policy and scope for current terms. Scope counts measure published rows. Reward bounds use the listed maximum and currency. A missing account method is recorded as `unknown`.
+
+</details>
 
 ## How an agent reads the catalog
 
-On startup, your MCP client launches `catalog_mcp.py` over stdio. The server unpacks the bundled snapshot once and opens SQLite read-only. The client discovers the tools, then uses one to answer your question.
+Your client starts [`catalog_mcp.py`](catalog_mcp.py) over stdio. The server opens the bundled or cached SQLite snapshot read-only. In this example, `catalog_count` returns the number of Bugcrowd listings in the bundled snapshot.
 
 <picture>
   <source media="(max-width: 640px) and (prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/modhack2003/scopefold/main/assets/workflow-mobile.gif">
@@ -69,7 +130,7 @@ On startup, your MCP client launches `catalog_mcp.py` over stdio. The server unp
 </picture>
 
 <details>
-<summary><strong>Follow a different request</strong></summary>
+<summary><strong>Questions you can ask your agent</strong></summary>
 
 | Ask the agent | MCP tool | Where the answer comes from |
 | --- | --- | --- |
@@ -77,6 +138,8 @@ On startup, your MCP client launches `catalog_mcp.py` over stdio. The server unp
 | Which filters can I use? | `catalog_filter_options` | Filter definitions built into the catalog |
 | How many listings match these filters? | `catalog_count` | A filtered count in SQLite |
 | What policy is recorded for this program? | `review_program_policy` | The record for that exact name or ID, with source references when available |
+
+[All MCP tools and server architecture](docs/mcp-architecture.md)
 
 </details>
 
@@ -96,21 +159,11 @@ flowchart TD
 
 </details>
 
-| What you need | Where to go |
-| --- | --- |
-| Read a complete record | `python3 catalog.py show independent:mozilla-client` |
-| Check snapshot coverage and provenance | `python3 catalog.py stats` · `python3 catalog.py sources` |
-| Connect an assistant | [Client setup](docs/mcp-setup.md) · [Choose an agent prompt](#let-your-ai-agent-set-up-the-mcp) · [Server design](docs/mcp-architecture.md) |
-| Open the database in a SQL editor | [Download SQLite](https://github.com/modhack2003/scopefold/raw/refs/heads/main/data/catalog.sqlite3.gz) and decompress it |
+## Catalog updates
 
-<details>
-<summary><strong>How to read the records</strong></summary>
+The [refresh workflow](.github/workflows/catalog-refresh.yml) runs every six hours and refreshes directories whose last successful check was at least 48 hours ago. See the [source report](https://modhack2003.github.io/scopefold/explore.html#report) for the latest check times.
 
-A community listing can lack an owner-reviewed policy. Check the linked policy and scope for current terms. Scope counts measure published rows. Reward bounds use the listed maximum and currency. A missing account method is recorded as `unknown`.
-
-Search results include `total`, `programs`, and `next_offset`. Pass the returned offset with `--offset` for the next page.
-
-</details>
+The explorer and MCP server can show newer counts than the bundled CLI snapshot. The server checks for updates at startup and on the next catalog read after an hour. It keeps serving the current snapshot while it verifies a download. Add `--offline` to the server arguments to skip update checks, or `--database PATH` to pin a snapshot.
 
 <details>
 <summary><strong>Build from a newer JSON snapshot</strong></summary>
@@ -123,4 +176,4 @@ python3 publish_catalog.py --database updated.sqlite3.gz
 
 </details>
 
-[Snapshot maintenance and evidence format](docs/snapshot-maintenance.md)
+[Snapshot maintenance, recovery, and evidence format](docs/snapshot-maintenance.md)
