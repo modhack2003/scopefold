@@ -96,8 +96,15 @@ function filterInput(key, spec) {
 }
 
 function query() {
-  const filters = new Map([...new FormData(form)].filter(([, value]) => value.trim()));
+  const filters = new Map([...new FormData(form)].filter(([key, value]) => key !== "filter-search" && value.trim()));
   for (const [key, value] of filters) filters.set(key, value.trim());
+  const presetKey = filters.get("preset");
+  filters.delete("preset");
+  if (presetKey && data.presets?.[presetKey]) {
+    for (const [k, v] of Object.entries(data.presets[presetKey].filters)) {
+      if (!filters.has(k)) filters.set(k, String(v));
+    }
+  }
   if (filters.has("max_participants") && !filters.has("participation_period")) {
     throw new Error("Choose a measurement period to filter by participant count.");
   }
@@ -111,15 +118,27 @@ function matches(row, filters) {
       if (![row[0], row[1], ...row[2]].some(value => value.toLowerCase().includes(term))) return false;
       continue;
     }
+    const spec = data.filters[key];
+    if (!spec) continue;
     const actual = row[column.get(key)];
     if (actual == null) return false;
-    const spec = data.filters[key];
     let expected = target;
     if (spec.type === "bool") expected = Number(target === "true");
     if (spec.type === "integer" || spec.type === "percent") expected = Number(target);
-    if (spec.type === "currency" || key === "publisher_country") expected = target.toUpperCase();
-    if (spec.operator === "contains" && !actual.includes(expected)) return false;
+    if (spec.type === "currency" || key === "publisher_country" || key === "exclude_country") expected = target.toUpperCase();
+    const listHas = (arr, item) => Array.isArray(arr) && arr.some(v => String(v).toLowerCase() === String(item).toLowerCase());
+    if (spec.operator === "in_list" && !listHas(actual, expected)) return false;
+    if (spec.operator === "not_in_list" && listHas(actual, expected)) return false;
+    if (spec.operator === "contains") {
+      if (Array.isArray(actual)) {
+        if (!actual.includes(expected)) return false;
+      } else if (!String(actual).toLowerCase().includes(String(expected).toLowerCase())) {
+        return false;
+      }
+    }
+    if (spec.operator === "prefix" && !String(actual).toLowerCase().startsWith(String(expected).toLowerCase())) return false;
     if (spec.operator === "=" && actual !== expected) return false;
+    if (spec.operator === "!=" && actual === expected) return false;
     if (spec.operator === ">=" && actual < expected) return false;
     if (spec.operator === "<=" && actual > expected) return false;
   }
@@ -495,16 +514,64 @@ byId("previous").addEventListener("click", () => { page -= 1; render(); });
 byId("next").addEventListener("click", () => { page += 1; render(); });
 byId("compare").addEventListener("click", compare);
 
+function buildGroupedFilters(index) {
+  const container = byId("filters");
+  const groups = index.groups || {general: {description: "Filters", filters: Object.keys(index.filters)}};
+  const sections = [];
+  for (const [groupKey, groupMeta] of Object.entries(groups)) {
+    const details = append(container, "details");
+    details.className = "filter-group";
+    append(details, "summary", `${groupMeta.description} (${groupMeta.filters.length})`);
+    const grid = append(details, "div");
+    grid.className = "filter-grid";
+    let hasActive = false;
+    const fields = [];
+    for (const key of groupMeta.filters) {
+      if (key === "platform" || !index.filters[key]) continue;
+      const spec = index.filters[key];
+      const fieldEl = filterInput(key, spec);
+      grid.append(fieldEl);
+      fields.push({el: fieldEl, text: `${key} ${spec.description}`.toLowerCase()});
+      if (params.has(key)) {
+        hasActive = true;
+        byId("more").open = true;
+      }
+    }
+    if (hasActive) details.open = true;
+    sections.push({details, fields});
+  }
+  const searchInput = byId("filter-search");
+  if (searchInput) {
+    searchInput.addEventListener("input", () => {
+      const term = searchInput.value.trim().toLowerCase();
+      for (const {details, fields} of sections) {
+        let visible = 0;
+        for (const item of fields) {
+          const show = !term || item.text.includes(term);
+          item.el.hidden = !show;
+          if (show) visible += 1;
+        }
+        details.hidden = visible === 0;
+        if (term && visible > 0) details.open = true;
+      }
+    });
+  }
+}
+
 getJSON("catalog-data/index.json.gz").then(index => {
   data = index;
   column = new Map(data.keys.map((key, i) => [key, i + 3]));
   ids = new Map(data.rows.flatMap((row, i) => [row[0], ...row[2]].map(id => [id, i])));
   byId("name").value = params.get("q") ?? "";
   byId("platform").value = params.get("platform") ?? "";
-  for (const [key, spec] of Object.entries(data.filters)) {
-    if (key !== "platform") byId("filters").append(filterInput(key, spec));
-    if (key !== "platform" && params.has(key)) byId("more").open = true;
+  const presetSelect = byId("preset");
+  if (presetSelect && data.presets) {
+    for (const [key, meta] of Object.entries(data.presets)) {
+      presetSelect.append(new Option(`${label(key)} — ${meta.description}`, key));
+    }
+    presetSelect.value = params.get("preset") ?? "";
   }
+  buildGroupedFilters(index);
   render();
   renderCoverage();
   renderChanges();

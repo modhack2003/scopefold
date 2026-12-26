@@ -53,8 +53,9 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-# Use direct, certificate-verified HTTPS. A redirect never receives the token.
-OPENER = build_opener(ProxyHandler({}), NoRedirect())
+# Use direct, certificate-verified HTTPS by default. Set SCOPEFOLD_TRUST_PROXY=1 to honor env proxies.
+# A redirect never receives the token.
+OPENER = build_opener(NoRedirect()) if os.environ.get('SCOPEFOLD_TRUST_PROXY') == '1' else build_opener(ProxyHandler({}), NoRedirect())
 
 
 def validated_token(token):
@@ -64,6 +65,12 @@ def validated_token(token):
 
 
 def credential_path():
+    env = os.environ.get('SCOPEFOLD_CONFIG_DIR')
+    if env:
+        return Path(env) / 'bugcrowd.token'
+    xdg = os.environ.get('XDG_CONFIG_HOME')
+    if xdg:
+        return Path(xdg) / 'scopefold' / 'bugcrowd.token'
     return Path.home() / '.config' / 'scopefold' / 'bugcrowd.token'
 
 

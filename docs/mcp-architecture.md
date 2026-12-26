@@ -1,38 +1,49 @@
 # Catalog MCP architecture
 
-The MCP runs on the same machine as the MCP host and reads the existing SQLite snapshot. It gives a researcher the provenance and policy notes for a program they already have in mind. It also reports aggregate snapshot coverage. The optional Bugcrowd tools read live data for an explicitly named public engagement.
+The MCP server (`catalog_mcp.py`) runs over **local stdio using Python's standard library only** — no `pip` install, no `pydantic-core` or `rpds-py`, no Rust toolchain. It runs on **Python 3.9+**, Linux, macOS, Windows, Android/Termux, Alpine, and **512 MB RAM devices** (measured under 30 MB peak RSS).
 
 ```mermaid
 flowchart LR
-    Host["MCP client"] -->|"stdio"| Server["Catalog MCP"]
-    Server -->|"fixed parameterized queries"| DB["SQLite snapshot (read-only)"]
-    Server -->|"policy review and coverage"| Host
+    Host["MCP client"] -->|"stdio JSON-RPC 2.0"| Server["Stdlib Catalog MCP"]
+    Server -->|"parameterized low-RAM SQLite (ro)"| DB["Cached SQLite snapshot"]
+    Server -->|"counts, facets, policy review"| Host
 ```
+
+## Tools
+
+### Always-on tools (14)
 
 | Tool | Input | Result |
 | --- | --- | --- |
-| `catalog_status` | None | Snapshot timestamp, schema version, record count, and coverage by source |
-| `catalog_filter_options` | None | Filter keys, types, and descriptions |
-| `catalog_count` | Catalog filters | One aggregate total |
-| `review_program_policy` | Exact program name or catalog ID, optional section and offset | One named program's recorded policy, disclosure terms, or test-account guidance, with source references |
+| `catalog_status` | None | Snapshot timestamps, coverage, filter/preset counts |
+| `catalog_filter_groups` | None | The 8 filter groups, counts per group, and `where` operators |
+| `catalog_filter_options` | Optional `group`, `query`, `limit`, `offset` | Paginated filter definitions (133 filters) |
+| `catalog_presets` | None | Built-in targeting presets and expanded filter dicts |
+| `catalog_count` | Optional `filters`, `where`, `preset` | Aggregate matching count |
+| `catalog_facet_counts` | `facet`, optional `filters`, `where`, `preset`, `limit` | Top value breakdown counts without returning records |
+| `catalog_changes` | Optional `since`, `kind`, `limit`, `offset` | Snapshot diff events |
+| `catalog_sources` | None | Source URLs and coverage counts |
+| `catalog_health` | None | Integrity check, RSS MB, SQLite low-memory PRAGMAs, cache path |
+| `review_program_policy` | Exact name/ID, optional `section` (`policy`, `disclosure`, `test_accounts`, `scope`), `offset` | One named program's policy, disclosure, accounts, or scope summary |
 | `bugcrowd_connection_status` | None | Optional Hacker API connection status |
-| `bugcrowd_review_engagement` | Exact public catalog ID and Bugcrowd engagement UUID | Live status, safe harbor and scope counts beside stored catalog evidence |
-| `bugcrowd_list_submissions` | Optional state, action filter and pagination | Status metadata for reports visible to the authenticated account |
-| `bugcrowd_get_submission_status` | Exact Bugcrowd submission UUID | Status metadata for one submission |
+| `bugcrowd_review_engagement` | Catalog ID and engagement UUID | Live status, safe harbor, and scope counts beside catalog data |
+| `bugcrowd_list_submissions` | Optional `state`, `needs_action`, pagination | Authenticated report status metadata |
+| `bugcrowd_get_submission_status` | Exact submission UUID | Status metadata for one submission |
 
-## Runtime and data
+### Opt-in search & shortlist tools (+4 with `--enable-search`)
 
-- The MCP starts from the bundled database or a newer cached snapshot. It expands the active snapshot to a private temporary directory and opens read-only SQLite connections. A background updater verifies a newer published snapshot before activating it.
-- Policy lookup uses literal, case-insensitive equality. Ambiguity returns a message asking for the exact catalog ID. Each response contains a fixed set of fields for review. Source and program URLs are reference links.
-- Clients start the server directly over MCP stdio. The process accepts fixed catalog operations. The opt-in Bugcrowd tools make HTTPS reads when called. The database stays read-only. The CLI continues to handle snapshot builds separately.
-- The default server checks for updates on startup and on use after an hour has elapsed. Existing requests finish on the snapshot they opened. Use `--offline` to skip fetching, or `--database PATH` to pin a specific snapshot. The program's published policy supplies current terms.
+Pass `--enable-search` (or set `SCOPEFOLD_ENABLE_SEARCH=1`) to expose direct target listing and comparison tools:
 
-## Verification
+| Tool | Input | Result |
+| --- | --- | --- |
+| `catalog_search` | `filters`, `where`, `preset`, `query`, `sort`, `desc`, `limit`, `offset`, `fields` | Paginated target shortlist |
+| `catalog_get_program` | Exact name or catalog ID | Full catalog record + source references |
+| `catalog_compare` | 2–3 names or catalog IDs | Side-by-side reward, scope, policy, and triage comparison |
+| `catalog_export_shortlist` | `filters`, `where`, `preset`, `query`, `format` (`urls`/`ids`/`jsonl`/`csv`/`table`), `limit` | Ready-to-pipe shortlist export |
 
-A local protocol smoke test starts the server from a different working directory, calls the catalog tools, and checks missing and literal-only lookups. Release checks run against the bundled catalog.
+## Runtime and low-memory design
 
-## Optional Bugcrowd reads
-
-The setup wizard stores the token per local user. Existing clients keep their stdio registration. The connection check makes a one-row permission probe and discards the payload. For a named record, the server verifies the canonical public brief anonymously, then matches the supplied UUID and engagement code through the Hacker API. It returns selected metadata and counts alongside the snapshot. The token goes only to the official Hacker API. See the [setup guide](bugcrowd.md).
-
-Submission checks use a separately configured read-only token. Submission metadata is returned to the local MCP client on demand and stays outside the catalog and refresh workflow.
+- Decompresses `catalog.sqlite3.gz` once into a single SHA-256 keyed cache file under `$SCOPEFOLD_CACHE_DIR` / `$XDG_CACHE_HOME/scopefold` / `~/.cache/scopefold` (removing stale unpacked copies immediately).
+- Opens read-only SQLite connections with `query_only = ON`, `cache_size = -2000` (2 MB cap, tunable via `SCOPEFOLD_SQLITE_CACHE_KB`), `mmap_size = 0`, and `temp_store = FILE`.
+- Streams snapshot updates in 64 KB chunks; use `--offline` to skip network checks, `--cache-dir PATH` to relocate the cache, or `--database PATH` to pin a snapshot.
+- Verifies cleanly with `python3 scripts/check_mcp.py` (stdlib only, no extra packages).

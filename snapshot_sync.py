@@ -35,15 +35,29 @@ def utc_stamp(value):
     return stamp
 
 
-def fetch(url, limit):
+def fetch(url, limit, dest=None):
     with urlopen(Request(url, headers={'User-Agent': 'Scopefold catalog refresh',
                                       'Cache-Control': 'no-cache'}), timeout=20) as response:
         if response.url != url:
             raise ValueError('Unexpected redirect while fetching snapshot')
-        data = response.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError('Response exceeds the catalog size limit')
-    return data
+        total = 0
+        if dest is not None:
+            digest = sha256()
+            with Path(dest).open('wb') as output:
+                while chunk := response.read(65536):
+                    total += len(chunk)
+                    if total > limit:
+                        raise ValueError('Response exceeds the catalog size limit')
+                    digest.update(chunk)
+                    output.write(chunk)
+            return digest.hexdigest(), total
+        chunks = []
+        while chunk := response.read(65536):
+            total += len(chunk)
+            if total > limit:
+                raise ValueError('Response exceeds the catalog size limit')
+            chunks.append(chunk)
+        return b''.join(chunks)
 
 
 def read_manifest():
@@ -68,12 +82,20 @@ def download_snapshot(manifest):
     return data
 
 
+def download_snapshot_to_file(manifest, target):
+    digest, size = fetch(SITE + f'snapshots/{manifest["sha256"]}.sqlite3.gz', manifest['bytes'], dest=target)
+    if size != manifest['bytes'] or digest != manifest['sha256']:
+        Path(target).unlink(missing_ok=True)
+        raise ValueError('Snapshot checksum or length mismatch')
+    return target
+
+
 def snapshot_stamp(info):
     return utc_stamp(info.get('updated_at') or info['captured_at'])
 
 
 def inspect(database):
-    with open_catalog(database) as conn:
+    with open_catalog(database, use_cache=False) as conn:
         info = metadata(conn)
         if conn.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
             raise ValueError('SQLite integrity check failed')
@@ -88,7 +110,7 @@ def inspect(database):
 def unpack(packed, database):
     with gzip.open(packed, 'rb') as source, database.open('wb') as output:
         remaining = DATABASE_LIMIT
-        while chunk := source.read(1024 * 1024):
+        while chunk := source.read(65536):
             remaining -= len(chunk)
             if remaining < 0:
                 raise ValueError('Unpacked database exceeds the catalog size limit')
@@ -97,6 +119,12 @@ def unpack(packed, database):
 
 
 def cache_file():
+    env = os.environ.get('SCOPEFOLD_CACHE_DIR')
+    if env:
+        return Path(env) / 'catalog.sqlite3.gz'
+    xdg = os.environ.get('XDG_CACHE_HOME')
+    if xdg:
+        return Path(xdg) / 'scopefold' / 'catalog.sqlite3.gz'
     return Path.home() / '.cache' / 'scopefold' / 'catalog.sqlite3.gz'
 
 
@@ -122,7 +150,12 @@ class SnapshotManager:
         try:
             info = unpack(self.cache, candidate)
             if snapshot_stamp(info) >= snapshot_stamp(self.info):
+                previous = self.path
                 self.path, self.info, self.origin = candidate, info, 'cache'
+                if previous != candidate:
+                    previous.unlink(missing_ok=True)
+            else:
+                candidate.unlink(missing_ok=True)
         except (OSError, EOFError, ValueError, sqlite3.Error, KeyError, TypeError):
             candidate.unlink(missing_ok=True)
 
@@ -155,16 +188,24 @@ class SnapshotManager:
         data = download_snapshot(manifest)
         candidate = self.work / 'incoming.sqlite3'
         packed = self.work / 'incoming.gz'
-        packed.write_bytes(data)
-        info = unpack(packed, candidate)
-        if (snapshot_stamp(info) != utc_stamp(manifest['snapshot_at'])
-                or info['program_count'] != manifest['program_count']):
-            raise ValueError('Snapshot metadata does not match its manifest')
-        with self.lock:
-            active = self.work / 'active.sqlite3'
-            candidate.replace(active)
-            self.path, self.info, self.origin = active, info, 'download'
-        self.save_cache(packed)
+        try:
+            packed.write_bytes(data)
+            del data
+            info = unpack(packed, candidate)
+            if (snapshot_stamp(info) != utc_stamp(manifest['snapshot_at'])
+                    or info['program_count'] != manifest['program_count']):
+                raise ValueError('Snapshot metadata does not match its manifest')
+            with self.lock:
+                active = self.work / 'active.sqlite3'
+                previous = self.path
+                candidate.replace(active)
+                self.path, self.info, self.origin = active, info, 'download'
+                if previous != active:
+                    previous.unlink(missing_ok=True)
+            self.save_cache(packed)
+        finally:
+            packed.unlink(missing_ok=True)
+            candidate.unlink(missing_ok=True)
 
     def save_cache(self, packed):
         temporary = None
@@ -172,7 +213,7 @@ class SnapshotManager:
             self.cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=self.cache.parent, delete=False) as output, packed.open('rb') as source:
                 temporary = Path(output.name)
-                shutil.copyfileobj(source, output)
+                shutil.copyfileobj(source, output, length=65536)
             temporary.replace(self.cache)
         except OSError:
             # The verified snapshot is already active for this server.
@@ -184,7 +225,7 @@ class SnapshotManager:
     @contextmanager
     def connection(self):
         self.check_if_due()
-        with self.lock, open_catalog(self.path) as conn:
+        with self.lock, open_catalog(self.path, use_cache=False) as conn:
             yield conn
 
     def status(self, info):

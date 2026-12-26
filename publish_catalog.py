@@ -10,7 +10,7 @@ import re
 from urllib.parse import urlencode
 from xml.etree import ElementTree as XML
 
-from catalog import DEFAULT_DATABASE, FILTERS, TAGS, compact, field, filter_options, open_catalog
+from catalog import DEFAULT_DATABASE, FILTERS, GROUPS, TAGS, compact, field, filter_groups, filter_options, list_presets, open_catalog
 from catalog_review import SECTIONS, coverage, metadata, records, related_listings, project_section
 
 SITE = 'https://modhack2003.github.io/scopefold/'
@@ -62,12 +62,30 @@ def home_counts(destination, programs, snapshot_at):
     page.write_text(html, encoding='utf-8')
 
 
+def _extract_filter_value(record, spec):
+    if spec.source_kind == 'tag':
+        path = TAGS[spec.source_key]
+        return field(record, path) or []
+    if spec.source_kind == 'json_array':
+        raw = field(record, tuple(spec.source_key.split('.')))
+        return raw if isinstance(raw, list) else []
+    if spec.source_kind == 'json_keys':
+        raw = field(record, tuple(spec.source_key.split('.')))
+        if isinstance(raw, dict):
+            return [k for k, v in raw.items() if isinstance(v, (int, float)) and v > 0]
+        return []
+    return None
+
+
 def publish(database, destination):
+    expr_filters = [(key, spec) for key, spec in FILTERS.items() if spec.source_kind == 'expr']
+    list_filters = [(key, spec) for key, spec in FILTERS.items() if spec.source_kind != 'expr']
     with open_catalog(database) as conn:
         snapshot = metadata(conn)
         programs = sorted(records(conn), key=lambda r: (r['name'].casefold(), r['id']))
-        expressions = ', '.join(spec.expression for spec in FILTERS.values())
-        values = {row[0]: list(row[1:]) for row in conn.execute(f'SELECT p.id, {expressions} FROM program p')}
+        expressions = ', '.join(spec.expression for _, spec in expr_filters)
+        values = {row[0]: dict(zip([k for k, _ in expr_filters], row[1:]))
+                  for row in conn.execute(f'SELECT p.id, {expressions} FROM program p')}
 
     data_dir = destination / 'catalog-data'
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -79,6 +97,8 @@ def publish(database, destination):
     for event in events:
         by_program[event['program_id']].append(event)
     related = related_listings(programs)
+    all_options = filter_options()
+    all_keys = list(all_options)
     items = []
     shards = set()
 
@@ -87,8 +107,12 @@ def publish(database, destination):
         for record in programs[start:start + PAGE_SIZE]:
             ident = record['id']
             aliases = record.get('history', {}).get('aliases', [])
-            items.append([ident, record['name'], aliases, *values[ident],
-                          *(field(record, path) or [] for path in TAGS.values())])
+            row_map = values[ident]
+            for key, spec in list_filters:
+                row_map[key] = _extract_filter_value(record, spec)
+            for key, path in TAGS.items():
+                row_map[key] = field(record, path) or []
+            items.append([ident, record['name'], aliases, *(row_map[key] for key in all_keys)])
             profile = {key: record.get(key) for key in
                        ('id', 'name', 'platform', 'status', 'program_type', 'reward', 'published')}
             profile.update({key: project_section(record, key) for key in SECTIONS})
@@ -108,7 +132,8 @@ def publish(database, destination):
     write_json(data_dir / 'index.json.gz', {
         'snapshot_at': snapshot_at, 'previous_snapshot_at': snapshot.get('previous_snapshot_at'),
         'coverage': source_coverage, 'refresh_sources': snapshot.get('refresh_sources', {}),
-        'filters': filter_options(), 'keys': list(filter_options()),
+        'filters': all_options, 'keys': all_keys,
+        'groups': filter_groups(), 'presets': list_presets(),
         'page_size': PAGE_SIZE, 'rows': items,
         'events': [{key: event[key] for key in ('id', 'program_id', 'name', 'at', 'kind')}
                    for event in events[:100]],

@@ -36,11 +36,17 @@
           <option value="bugcrowd">Bugcrowd</option>
           <option value="independent">Independent</option>
         </select>
+        <label for="preset">Preset</label>
+        <select id="preset" name="preset">
+          <option value="">No preset</option>
+        </select>
         <button type="submit">Apply</button>
         <details id="more">
           <summary>More filters</summary>
           <p>All conditions must match. Unknown values stay out of filtered results.</p>
-          <div id="filters" class="filter-grid"></div>
+          <label for="filter-search">Find a filter</label>
+          <input type="search" id="filter-search" placeholder="Search 125+ filters (e.g. wildcard, critical, api)">
+          <div id="filters"></div>
         </details>
         <button type="reset" class="secondary">Clear filters</button>
       </form>

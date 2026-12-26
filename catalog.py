@@ -3,19 +3,69 @@
 
 import argparse
 from contextlib import closing, contextmanager
-from datetime import date
+import csv
 import gzip
+from hashlib import sha256
+import io
 import json
+import os
+from pathlib import Path
 import shutil
 import sqlite3
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import NamedTuple
+import sys
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
+from catalog_filters import (  # noqa: F401 - re-exported for callers
+    FACETS,
+    FILTERS,
+    GROUPS,
+    PRESETS,
+    SORT_FIELDS,
+    TAGS,
+    Filter,
+    date_field,
+    expand_preset,
+    facet_sql,
+    filter_groups,
+    filter_options,
+    filter_query,
+    filter_value,
+    list_presets,
+    parse_where_clause,
+    record_field,
+)
 from catalog_review import (apply_evidence, compare_snapshots, coverage, domain_counts, metadata,
                             records as read_records, snapshot_order)
 
 DEFAULT_DATABASE = Path(__file__).resolve().parent / 'data' / 'catalog.sqlite3.gz'
+DEFAULT_FIELDS = (
+    'id', 'name', 'platform', 'program_type', 'status', 'reward_type',
+    'reward_currency', 'reward_max', 'evidence_level', 'account_mode',
+    'safe_harbor', 'policy_url', 'scope_url',
+)
+EXTRA_FIELDS = {
+    'policy_review_status': 'p.policy_review_status',
+    'industry': record_field('industry'),
+    'reporting_channel': record_field('reporting.channel'),
+    'service_level': record_field('platform_metadata.service_level'),
+    'reward_min': record_field('reward.min_amount'),
+    'in_scope_count': record_field('scope.in_scope_count'),
+    'out_of_scope_count': record_field('scope.out_of_scope_count'),
+    'wildcard_scope': f"COALESCE({record_field('scope.in_scope_by_category.domain_pattern')}, 0)",
+    'allows_critical': f"CASE WHEN COALESCE({record_field('scope.maximum_severity_caps.critical')}, 0) > 0 THEN 1 ELSE 0 END",
+    'disclosure': record_field('policy.disclosure'),
+    'response_efficiency': record_field('platform_metadata.response_efficiency_percent'),
+    'triage_active': record_field('platform_metadata.triage_active'),
+    'policy_published_at': date_field('policy.review.published_at'),
+    'policy_reviewed_at': date_field('policy.review.checked_at'),
+    'scope_checked_at': date_field('scope.source_checked_at'),
+    'first_seen': date_field('history.first_seen'),
+}
+ALL_SELECT_FIELDS = {
+    **{name: f'p.{name}' for name in DEFAULT_FIELDS},
+    **EXTRA_FIELDS,
+}
+
 SCHEMA = """
 CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE program (
@@ -37,6 +87,8 @@ CREATE TABLE program (
 );
 CREATE INDEX program_filter ON program (platform, reward_type, status);
 CREATE INDEX program_reward ON program (reward_currency, reward_max);
+CREATE INDEX program_name ON program (name COLLATE NOCASE, id);
+CREATE INDEX program_evidence ON program (evidence_level, policy_review_status, safe_harbor);
 CREATE TABLE tag (
     facet TEXT NOT NULL,
     value TEXT NOT NULL,
@@ -45,117 +97,70 @@ CREATE TABLE tag (
 ) WITHOUT ROWID;
 """
 
-FACETS = {
-    'platform': 'platform',
-    'program_type': 'program_type',
-    'status': 'status',
-    'reward': 'reward_type',
-    'evidence': 'evidence_level',
-    'policy_review': 'policy_review_status',
-    'account': 'account_mode',
-    'safe_harbor': 'safe_harbor',
-}
-TAGS = {
-    'scope': ('scope', 'categories'),
-    'technology': ('published', 'technologies'),
-    'policy_rule': ('policy', 'rule_signals'),
-    'policy_topic': ('policy', 'topics_to_review'),
-    'language': ('policy', 'languages'),
-    'publisher_country': ('publisher_country_hints',),
-}
+
+def cache_dir(override=None):
+    if override is not None:
+        return Path(override)
+    env = os.environ.get('SCOPEFOLD_CACHE_DIR')
+    if env:
+        return Path(env)
+    xdg = os.environ.get('XDG_CACHE_HOME')
+    if xdg:
+        return Path(xdg) / 'scopefold'
+    return Path.home() / '.cache' / 'scopefold'
 
 
-class Filter(NamedTuple):
-    expression: str
-    operator: str
-    kind: str
-    help: str
-
-
-def record_field(path):
-    return f"json_extract(p.record, '$.{path}')"
-
-
-def date_field(path):
-    return f"substr({record_field(path)}, 1, 10)"
-
-
-FILTERS = {
-    **{key: Filter(f'p.{column}', '=', 'text', f'Match the catalog {key.replace("_", " ")}')
-       for key, column in FACETS.items()},
-    'listed_after': Filter("CASE WHEN json_extract(p.record, '$.history.initial_baseline') = 0 "
-                           f"THEN {date_field('history.first_seen')} END", '>=', 'date',
-                           'First observed after the initial baseline, on or after this date'),
-    'launch_after': Filter(date_field('published.launch_date'), '>=', 'date', 'Owner-reported launch date'),
-    'min_domains': Filter(record_field('scope.unique_domains'), '>=', 'integer', 'Minimum explicit in-scope hostnames'),
-    'max_domains': Filter(record_field('scope.unique_domains'), '<=', 'integer', 'Maximum explicit in-scope hostnames'),
-    'min_wildcards': Filter(record_field('scope.wildcard_entries'), '>=', 'integer', 'Minimum explicit wildcard entries'),
-    'max_wildcards': Filter(record_field('scope.wildcard_entries'), '<=', 'integer', 'Maximum explicit wildcard entries'),
-    'max_participants': Filter(record_field('published.participation.count'), '<=', 'integer', 'Maximum published participant count in the selected period'),
-    'participation_period': Filter(record_field('published.participation.period'), '=', 'text', 'Published measurement period'),
-    'industry': Filter(record_field('industry'), '=', 'text', 'Published industry label'),
-    'disclosure': Filter(record_field('policy.disclosure'), '=', 'text', 'Disclosure policy label'),
-    'reporting_channel': Filter(record_field('reporting.channel'), '=', 'text', 'Reporting channel label'),
-    'scope_summary_status': Filter(record_field('scope.summary_status'), '=', 'text', 'Scope summary evidence status'),
-    'account_documented': Filter(record_field('selection.account_access_documented'), '=', 'bool', 'Documented account access method'),
-    'official_reward': Filter(record_field('selection.reward_confirmed_by_official_listing_or_policy'), '=', 'bool', 'Monetary reward indicated by an official source'),
-    'offers_swag': Filter(record_field('platform_metadata.offers_swag'), '=', 'bool', 'Published swag indicator'),
-    'bounty_splitting': Filter(record_field('platform_metadata.allows_bounty_splitting'), '=', 'bool', 'Published bounty splitting indicator'),
-    'triage_active': Filter(record_field('platform_metadata.triage_active'), '=', 'bool', 'Published active triage indicator'),
-    'policy_reviewed_after': Filter(date_field('policy.review.checked_at'), '>=', 'date', 'Policy checked on or after this date'),
-    'policy_reviewed_before': Filter(date_field('policy.review.checked_at'), '<=', 'date', 'Policy checked on or before this date'),
-    'policy_published_after': Filter(date_field('policy.review.published_at'), '>=', 'date', 'Policy published on or after this date'),
-    'policy_published_before': Filter(date_field('policy.review.published_at'), '<=', 'date', 'Policy published on or before this date'),
-    'scope_checked_after': Filter(date_field('scope.source_checked_at'), '>=', 'date', 'Scope source checked on or after this date'),
-    'scope_checked_before': Filter(date_field('scope.source_checked_at'), '<=', 'date', 'Scope source checked on or before this date'),
-    'min_scope_entries': Filter(record_field('scope.in_scope_count'), '>=', 'integer', 'Minimum number of published in-scope rows'),
-    'max_scope_entries': Filter(record_field('scope.in_scope_count'), '<=', 'integer', 'Maximum number of published in-scope rows'),
-    'min_excluded_entries': Filter(record_field('scope.out_of_scope_count'), '>=', 'integer', 'Minimum number of published out-of-scope rows'),
-    'max_excluded_entries': Filter(record_field('scope.out_of_scope_count'), '<=', 'integer', 'Maximum number of published out-of-scope rows'),
-    'min_response_efficiency': Filter(record_field('platform_metadata.response_efficiency_percent'), '>=', 'percent', 'Minimum published response efficiency percentage'),
-    'min_bounty': Filter('p.reward_max', '>=', 'integer', 'Minimum listed maximum payout in the selected currency'),
-    'max_bounty': Filter('p.reward_max', '<=', 'integer', 'Maximum listed maximum payout in the selected currency'),
-    'reward_currency': Filter('p.reward_currency', '=', 'currency', 'Listed three-letter payout currency'),
-}
-
-
-def filter_value(value, kind):
-    if kind == 'bool':
-        if isinstance(value, bool):
+def _sqlite_cache_kb():
+    raw = os.environ.get('SCOPEFOLD_SQLITE_CACHE_KB', '2000')
+    try:
+        value = int(raw)
+        if 256 <= value <= 65536:
             return value
-        if isinstance(value, str) and value.lower() in {'true', 'false'}:
-            return value.lower() == 'true'
-        raise ValueError('Expected true or false')
-    if kind in {'integer', 'percent'}:
-        if type(value) is int or isinstance(value, str) and value.isascii() and value.isdecimal():
-            value = int(value)
-            limit = 100 if kind == 'percent' else 2**63 - 1
-            if 0 <= value <= limit:
-                return value
-        raise ValueError(f'Expected an integer from 0 to {100 if kind == "percent" else 2**63 - 1}')
-    if not isinstance(value, str) or not value.strip() or len(value) > 200:
-        raise ValueError('Expected text up to 200 characters')
-    value = value.strip()
-    if kind == 'date':
-        if len(value) != 10 or date.fromisoformat(value).isoformat() != value:
-            raise ValueError('Expected YYYY-MM-DD')
-    if kind == 'currency':
-        if len(value) != 3 or not value.isascii() or not value.isalpha():
-            raise ValueError('Expected a three-letter currency code')
-        value = value.upper()
-    return value
+    except ValueError:
+        pass
+    return 2000
 
 
-def filter_options():
-    options = {
-        key: {'type': spec.kind, 'operator': spec.operator, 'description': spec.help}
-        for key, spec in FILTERS.items()
-    }
-    options.update({
-        key: {'type': 'text', 'operator': 'contains', 'description': f'Catalog {key.replace("_", " ")} tag'}
-        for key in TAGS
-    })
-    return options
+def apply_low_memory_pragmas(conn):
+    """Bound SQLite RAM usage so queries stay comfortable on 512 MB devices."""
+    cache_kb = _sqlite_cache_kb()
+    conn.execute('PRAGMA query_only = ON')
+    conn.execute(f'PRAGMA cache_size = -{cache_kb}')
+    conn.execute('PRAGMA mmap_size = 0')
+    conn.execute('PRAGMA temp_store = FILE')
+
+
+def _file_digest(path):
+    digest = sha256()
+    with path.open('rb') as stream:
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _cached_unpacked_path(gz_path, cache_root=None):
+    """Decompress a .gz snapshot once into a single SHA-256 keyed cache file."""
+    target_dir = cache_dir(cache_root)
+    digest = _file_digest(gz_path)
+    target = target_dir / f'unpacked-{digest[:16]}.sqlite3'
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=target_dir, prefix='unpacked-', suffix='.tmp', delete=False) as dest:
+            temporary = Path(dest.name)
+            with gzip.open(gz_path, 'rb') as raw:
+                shutil.copyfileobj(raw, dest, length=65536)
+        temporary.replace(target)
+        # Keep only one unpacked database in cache to save flash/tmpfs space.
+        for old in target_dir.glob('unpacked-*.sqlite3'):
+            if old != target:
+                old.unlink(missing_ok=True)
+        return target
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def compact(value):
@@ -227,79 +232,178 @@ def build(source, output, previous=None, evidence=None):
             conn.execute('VACUUM')
         with database.open('rb') as raw, packed.open('wb') as dest:
             with gzip.GzipFile(filename='', mode='wb', fileobj=dest, mtime=0) as compressed:
-                shutil.copyfileobj(raw, compressed)
+                shutil.copyfileobj(raw, compressed, length=65536)
         packed.replace(output)
     print(compact({'programs': len(records), 'compressed_bytes': output.stat().st_size,
                    'file': str(output)}))
 
 
 @contextmanager
-def open_catalog(path):
+def open_catalog(path, cache_root=None, use_cache=True):
+    path = Path(path)
     if path.suffix == '.gz':
+        if use_cache:
+            try:
+                cached = _cached_unpacked_path(path, cache_root)
+            except OSError:
+                cached = None
+            if cached is not None:
+                with open_catalog(cached, use_cache=False) as conn:
+                    yield conn
+                return
         with TemporaryDirectory() as temp:
             unpacked = Path(temp) / 'catalog.sqlite3'
             with gzip.open(path, 'rb') as raw, unpacked.open('wb') as dest:
-                shutil.copyfileobj(raw, dest)
-            with open_catalog(unpacked) as conn:
+                shutil.copyfileobj(raw, dest, length=65536)
+            with open_catalog(unpacked, use_cache=False) as conn:
                 yield conn
         return
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
+        apply_low_memory_pragmas(conn)
         yield conn
 
 
-def filter_query(filters):
-    conditions = []
-    params = []
-    for key, value in filters.items():
-        spec = FILTERS.get(key)
-        if spec:
-            value = filter_value(value, spec.kind)
-            conditions.append(f'{spec.expression} {spec.operator} ?')
-            params.append(value)
-        elif key in TAGS:
-            value = filter_value(value, 'text')
-            conditions.append(
-                'EXISTS (SELECT 1 FROM tag AS t WHERE t.program_id = p.id AND t.facet = ? AND t.value = ?)'
-            )
-            params.extend((key, value.upper() if key == 'publisher_country' else value))
-        else:
-            raise ValueError(f'Unknown catalog filter {key!r}')
-    if 'max_participants' in filters and 'participation_period' not in filters:
-        raise ValueError('A max_participants filter requires participation_period.')
-    if {'min_bounty', 'max_bounty'} & filters.keys() and 'reward_currency' not in filters:
-        conditions.append('p.reward_currency = ?')
-        params.append('USD')
-    return conditions, params
+def _name_or_alias_clause(text):
+    return (
+        '(instr(lower(p.name), lower(?)) > 0 '
+        'OR instr(lower(p.id), lower(?)) > 0 '
+        "OR EXISTS (SELECT 1 FROM json_each(p.record, '$.history.aliases') AS a "
+        'WHERE instr(lower(a.value), lower(?)) > 0))',
+        [text, text, text],
+    )
 
 
-def count_matches(conn, filters):
-    conditions, params = filter_query(filters)
-    where = ' AND '.join(conditions) if conditions else '1'
-    return conn.execute(f'SELECT count(*) FROM program AS p WHERE {where}', params).fetchone()[0]
+def count_matches(conn, filters, where=None):
+    conditions, params = filter_query(filters, where=where)
+    where_sql = ' AND '.join(conditions) if conditions else '1'
+    return conn.execute(f'SELECT count(*) FROM program AS p WHERE {where_sql}', params).fetchone()[0]
+
+
+def facet_counts(conn, facet, filters=None, where=None, limit=20):
+    if not 1 <= limit <= 100:
+        raise ValueError('Facet limit must be between 1 and 100.')
+    sql_template, facet_params = facet_sql(facet)
+    conditions, params = filter_query(filters or {}, where=where)
+    where_sql = ' AND '.join(conditions) if conditions else '1'
+    rows = conn.execute(
+        sql_template.format(where=where_sql),
+        [*facet_params, *params, limit],
+    ).fetchall()
+    return [{'value': row[0], 'count': row[1]} for row in rows]
+
+
+def _resolve_fields(fields):
+    if not fields:
+        return list(DEFAULT_FIELDS)
+    selected = []
+    for name in fields:
+        key = name.strip()
+        if not key:
+            continue
+        if key not in ALL_SELECT_FIELDS:
+            raise ValueError(f'Unknown output field {key!r}. Allowed: {", ".join(sorted(ALL_SELECT_FIELDS))}')
+        if key not in selected:
+            selected.append(key)
+    if not selected:
+        raise ValueError('Select at least one output field.')
+    return selected
+
+
+def search_records(conn, filters=None, where=None, query_text=None, sort='name', desc=False,
+                   limit=20, offset=0, fields=None):
+    if sort not in SORT_FIELDS:
+        raise ValueError(f'Unknown sort field {sort!r}. Allowed: {", ".join(sorted(SORT_FIELDS))}')
+    if not 1 <= limit <= 100:
+        raise ValueError('Choose a limit between 1 and 100.')
+    if offset < 0:
+        raise ValueError('Choose a non-negative offset.')
+    selected_fields = _resolve_fields(fields)
+    conditions, params = filter_query(filters or {}, where=where)
+    if query_text:
+        name_sql, name_params = _name_or_alias_clause(query_text)
+        conditions.append(name_sql)
+        params.extend(name_params)
+    where_sql = ' AND '.join(conditions) if conditions else '1'
+    total = conn.execute(f'SELECT count(*) FROM program AS p WHERE {where_sql}', params).fetchone()[0]
+    select_expr = ', '.join(f'{ALL_SELECT_FIELDS[name]} AS "{name}"' for name in selected_fields)
+    order_dir = 'DESC' if desc else 'ASC'
+    order_expr = SORT_FIELDS[sort]
+    rows = conn.execute(
+        f'SELECT {select_expr} FROM program AS p WHERE {where_sql} '
+        f'ORDER BY {order_expr} IS NULL, {order_expr} {order_dir}, p.id LIMIT ? OFFSET ?',
+        [*params, limit, offset],
+    )
+    next_offset = offset + limit
+    return {
+        'total': total,
+        'next_offset': next_offset if next_offset < total else None,
+        'programs': [dict(row) for row in rows],
+    }
 
 
 def search(conn, options):
     filters = {key: getattr(options, key, None) for key in (*FILTERS, *TAGS)}
     filters = {key: value for key, value in filters.items() if value is not None}
-    if {'min_bounty', 'max_bounty'} & filters.keys():
-        filters.setdefault('reward_currency', options.currency)
-    conditions, params = filter_query(filters)
-    if options.name:
-        conditions.append('instr(lower(p.name), lower(?)) > 0')
-        params.append(options.name)
-    where = ' AND '.join(conditions) if conditions else '1'
-    total = conn.execute(f'SELECT count(*) FROM program AS p WHERE {where}', params).fetchone()[0]
-    rows = conn.execute(
-        f'''SELECT id, name, platform, program_type, status, reward_type, reward_currency,
-                   reward_max, evidence_level, account_mode, safe_harbor, policy_url, scope_url
-            FROM program AS p WHERE {where}
-            ORDER BY name COLLATE NOCASE, id LIMIT ? OFFSET ?''',
-        [*params, options.limit, options.offset],
+    preset = getattr(options, 'preset', None)
+    if preset:
+        filters = expand_preset(preset, filters)
+    if ({'min_bounty', 'max_bounty', 'min_bounty_floor', 'max_bounty_floor'} & filters.keys()
+            and 'reward_currency' not in filters):
+        filters['reward_currency'] = getattr(options, 'currency', 'USD')
+    raw_where = getattr(options, 'where', None) or []
+    where = [parse_where_clause(item) for item in raw_where]
+    raw_fields = getattr(options, 'fields', None)
+    fields = raw_fields.split(',') if isinstance(raw_fields, str) and raw_fields.strip() else None
+    return search_records(
+        conn,
+        filters=filters,
+        where=where,
+        query_text=getattr(options, 'name', None),
+        sort=getattr(options, 'sort', 'name'),
+        desc=bool(getattr(options, 'desc', False)),
+        limit=options.limit,
+        offset=options.offset,
+        fields=fields,
     )
-    next_offset = options.offset + options.limit
-    return {'total': total, 'next_offset': next_offset if next_offset < total else None,
-            'programs': [dict(row) for row in rows]}
+
+
+def format_output(result, fmt):
+    if fmt == 'json':
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    programs = result.get('programs', [])
+    if fmt == 'jsonl':
+        return '\n'.join(compact(row) for row in programs)
+    if fmt == 'ids':
+        return '\n'.join(str(row.get('id', '')) for row in programs)
+    if fmt == 'urls':
+        return '\n'.join(str(row.get('policy_url') or row.get('scope_url') or '') for row in programs)
+    if fmt == 'csv':
+        if not programs:
+            return ''
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=list(programs[0].keys()))
+        writer.writeheader()
+        writer.writerows(programs)
+        return buffer.getvalue().rstrip('\r\n')
+    if fmt == 'table':
+        if not programs:
+            return 'No matching programs.'
+        cols = list(programs[0].keys())
+        widths = {col: max(len(col), *(len(str(row.get(col) if row.get(col) is not None else '')) for row in programs))
+                  for col in cols}
+        widths = {col: min(w, 42) for col, w in widths.items()}
+        header = '  '.join(col.ljust(widths[col]) for col in cols)
+        lines = [header, '  '.join('-' * widths[col] for col in cols)]
+        for row in programs:
+            lines.append('  '.join(
+                (str(row.get(col) if row.get(col) is not None else ''))[:widths[col]].ljust(widths[col])
+                for col in cols
+            ))
+        lines.append(f"\nShowing {len(programs)} of {result['total']:,}"
+                     + (f" (next_offset={result['next_offset']})" if result.get('next_offset') is not None else ''))
+        return '\n'.join(lines)
+    raise ValueError(f'Unsupported format {fmt!r}')
 
 
 def bounded(value):
@@ -320,6 +424,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, default=DEFAULT_DATABASE,
                         help='Path to the compressed or unpacked catalog')
+    parser.add_argument('--cache-dir', type=Path, default=None,
+                        help='Override cache directory for unpacked SQLite snapshot')
     commands = parser.add_subparsers(dest='command', required=True)
     importer = commands.add_parser('build', help='Import an existing program JSON snapshot')
     importer.add_argument('source', type=Path)
@@ -333,21 +439,41 @@ def main():
     bugcrowd.add_argument('--submissions', action='store_true', help='Use the separate read-only submissions token')
     commands.add_parser('stats', help='Show snapshot dates, counts and coverage')
     commands.add_parser('sources', help='Show source URLs and provenance')
-    commands.add_parser('filters', help='Show the available catalog filters')
+    commands.add_parser('presets', help='List built-in targeting filter presets')
+    flist = commands.add_parser('filters', help='Show the available catalog filters')
+    flist.add_argument('--group', choices=sorted(GROUPS), help='Show only filters in one group')
+    flist.add_argument('--query', help='Search filter keys and descriptions')
+    flist.add_argument('--groups', action='store_true', help='Show filter group summaries')
     show = commands.add_parser('show', help='Read the full catalog record by ID')
     show.add_argument('id')
-    filters = commands.add_parser('search', help='Return a page of matching program summaries')
+    facets = commands.add_parser('facets', help='Count distinct values for a facet or filter field')
+    facets.add_argument('facet')
+    facets.add_argument('--limit', type=bounded, default=20)
+    facets.add_argument('--preset', choices=sorted(PRESETS))
+    facets.add_argument('--where', action='append', default=[], help='Composable predicate (key=op:value)')
+    search_cmd = commands.add_parser('search', help='Return a page of matching program summaries')
     for key, spec in filter_options().items():
-        filters.add_argument('--' + key.replace('_', '-'), help=spec['description'])
-    filters.add_argument('--name')
-    filters.add_argument('--currency', default='USD', help='Payout threshold currency (default: USD)')
-    filters.add_argument('--limit', type=bounded, default=20)
-    filters.add_argument('--offset', type=nonnegative, default=0)
+        search_cmd.add_argument('--' + key.replace('_', '-'), help=spec['description'])
+    search_cmd.add_argument('--preset', choices=sorted(PRESETS), help='Apply a named targeting preset')
+    search_cmd.add_argument('--where', action='append', default=[],
+                            help='Composable predicate: key=op:value or key:exists/key:missing (repeatable)')
+    search_cmd.add_argument('--name', help='Match program name, catalog ID, or alias substring')
+    search_cmd.add_argument('--currency', default='USD', help='Payout threshold currency (default: USD)')
+    search_cmd.add_argument('--sort', choices=sorted(SORT_FIELDS), default='name')
+    search_cmd.add_argument('--desc', action='store_true', help='Sort descending')
+    search_cmd.add_argument('--fields', help='Comma-separated output fields')
+    search_cmd.add_argument('--format', choices=('json', 'jsonl', 'table', 'csv', 'ids', 'urls'), default='json')
+    search_cmd.add_argument('--limit', type=bounded, default=20)
+    search_cmd.add_argument('--offset', type=nonnegative, default=0)
     args = parser.parse_args()
 
     try:
         if args.command == 'filters':
-            print(json.dumps(filter_options(), ensure_ascii=False, indent=2))
+            payload = filter_groups() if args.groups else filter_options(group=args.group, query=args.query)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
+        if args.command == 'presets':
+            print(json.dumps(list_presets(), ensure_ascii=False, indent=2))
             return
         if args.command == 'build':
             build(args.source, args.database, args.previous, args.evidence)
@@ -372,9 +498,17 @@ def main():
                 verify_connection()
                 print('Bugcrowd connection verified.')
             return
-        with open_catalog(args.database) as conn:
+        with open_catalog(args.database, cache_root=args.cache_dir) as conn:
             if args.command == 'search':
                 result = search(conn, args)
+                rendered = format_output(result, args.format)
+                if rendered:
+                    print(rendered)
+                return
+            if args.command == 'facets':
+                preset_filters = expand_preset(args.preset) if args.preset else {}
+                where = [parse_where_clause(item) for item in args.where]
+                result = {'facet': args.facet, 'values': facet_counts(conn, args.facet, preset_filters, where, args.limit)}
             elif args.command == 'show':
                 row = conn.execute('SELECT record FROM program WHERE id = ?', (args.id,)).fetchone()
                 if row is None:

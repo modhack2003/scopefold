@@ -23,7 +23,7 @@ Open a program to review its policy, scope evidence, and account instructions. C
 
 ## Let your AI agent set up the MCP
 
-The Model Context Protocol (MCP) server requires Python 3.11+ and a client that supports local stdio. You can query the catalog without an API token.
+The Model Context Protocol (MCP) server uses **Python 3.9+ and its standard library only** (no `pip` install or Rust toolchain needed — runs on Linux, macOS, Windows, Termux, and 512 MB RAM devices). You can query the catalog without an API token.
 
 Click **Copy** in the upper-right corner of this block, then paste the prompt into your coding agent.
 
